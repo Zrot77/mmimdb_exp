@@ -6,6 +6,8 @@
 (2) PAD-UFES-20: pad_v4_mai.py와 같은 로짓·같은 α 선택 규칙으로 폴드별 값을 다시 만들어
     혼합 − 보조만(α=1), 혼합 − γ8 융합, 보조만 − γ8 융합(macro-F1, macro AUROC, 폴드 짝지은 95% CI)
     → 앞의 두 값이 표 4.6(+0.021 / +0.009)과 4.7절(+0.017 / +0.010)과 같은지 대조
+    meta 결손은 본문과 같은 투영 0 정의(meta_missing_proj0)로 계산 (pad_v4_mai.py의 기본값 meta_missing_input0은 참고로만 함께 출력)
+    → 본문 표 4.6 meta 결손: 혼합 − 융합 macro-F1 +0.005 [−0.012, +0.021], AUROC +0.003 [+0.001, +0.005]
 """
 import glob, json, os, sys
 import numpy as np
@@ -48,7 +50,8 @@ def part_mmimdb():
 def part_pad():
     print("\n" + "=" * 100); print("(2) PAD-UFES-20: 혼합 − 보조만(α=1) (폴드 5개, 폴드마다 seed 0~2 평균)"); print("=" * 100)
     import pad_v4_mai as P
-    for cell, key, hk, _, _ in P.CASES:
+    cases = [P.CASES[0], ("meta", "meta_missing_proj0", "headi", None, None), ("meta(참고: 입력 0 정의)", "meta_missing_input0", "headi", None, None)]
+    for cell, key, hk, _, _ in cases:
         V = {k: {"f": [], "a": []} for k in ("g8", "head", "mai")}; alphas = []
         for f in P.FOLDS:
             acc = {k: {"f": [], "a": []} for k in V}
