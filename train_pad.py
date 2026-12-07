@@ -10,6 +10,13 @@ suff probe = 다항 로지스틱 회귀(train fit, test macro-F1): image_raw(학
 v2 E2(사전등록 ADDENDUM_v2): only_image=분류기 입력 (pi,0), only_meta=(0,pm)로 학습·조기종료(보조 head 없음).
   천장 R 값: only_meta → eval.image_missing, only_image → eval.meta_missing(투영 0). 기존 방법의 동작·난수 소비는 불변.
 기록: elapsed_sec, gpu, torch/numpy 버전, git commit, checkpoint 경로(--save_model 시 학습가능 파라미터만 저장).
+v6 선행 기법 비교(ADDENDUM_v6_compare_prereg.md): mmin·kd 추가. 기존 방법의 동작·난수 소비는 불변(새 모듈은 mmin일 때만 생성).
+  mmin: CRA(train_v12와 같은 구조)로 결손 모달의 투영 표현을 남은 모달에서 재구성. 학습 때 표본마다 none/image결손/meta결손을
+        고르게 뽑아 재구성으로 대체, 손실 = CE + lam_rec·MSE(재구성). 평가 때 결손 모달 = 재구성
+        (meta_missing·meta_missing_input0 모두 재구성 값 — mmin에는 0 채움 정의가 없음).
+  kd: 같은 seed로 zerofill 교사를 먼저 학습·고정 → 학생 손실 = CE(full) + kd_w·[KL(교사 full ‖ 학생 image결손) + KL(교사 full ‖ 학생 meta결손)]
+      (결손 = 투영 0, MM-IMDb train_v12의 kd와 같은 구성, KL은 클래스 확률 분포).
+  --save_logits: json 저장 뒤 val·test 로짓을 v2_pad_dump.py와 같은 키로 저장(+headi·headm) → 결과 json에는 영향 없음.
 
 실행: python train_pad.py --data_dir $HOME/Yechan/mmimdb_data/data --fold 0 --method zerofill --out results/thesis_round/B2/pad_zerofill_f0.json
 """
@@ -26,6 +33,31 @@ from data_pad import build_meta, DIAGNOSES, LABEL, IMG
 import pandas as pd
 
 SIGLIP = "google/siglip-so400m-patch14-384"
+
+
+class ResAE(nn.Module):
+    """train_v12.ResAE와 같음 — 잔차 autoencoder 블록."""
+    def __init__(self, d, h):
+        super().__init__()
+        self.enc = nn.Linear(d, h)
+        self.dec = nn.Linear(h, d)
+
+    def forward(self, x):
+        return x + self.dec(F.relu(self.enc(x)))
+
+
+class CRA(nn.Module):
+    """train_v12.CRA와 같음 — Cascade Residual AutoEncoder(MMIN 핵심): 관측 모달 표현 → 없는 모달 표현."""
+    def __init__(self, in_d, out_d, hidden=256, n_blocks=3):
+        super().__init__()
+        self.inp = nn.Linear(in_d, out_d)
+        self.blocks = nn.ModuleList([ResAE(out_d, hidden) for _ in range(n_blocks)])
+
+    def forward(self, x):
+        h = self.inp(x)
+        for b in self.blocks:
+            h = b(h)
+        return h
 
 
 def img_index(data_dir):
@@ -53,7 +85,7 @@ class PadDS(Dataset):
 
 
 class PadModel(nn.Module):
-    def __init__(self, meta_dim, n_cls=6, unfreeze_last=3, dim=256, siglip_name=SIGLIP):
+    def __init__(self, meta_dim, n_cls=6, unfreeze_last=3, dim=256, siglip_name=SIGLIP, mmin=False, cra_blocks=3):
         super().__init__()
         from transformers import AutoModel
         self.siglip = AutoModel.from_pretrained(siglip_name)
@@ -71,6 +103,9 @@ class PadModel(nn.Module):
         self.cls = nn.Linear(2 * dim, n_cls)
         self.head_i = nn.Linear(dim, n_cls)
         self.head_m = nn.Linear(dim, n_cls)
+        if mmin:                                     # v6: mmin일 때만 생성(다른 방법의 초기화 난수 소비 불변)
+            self.cra_m2i = CRA(dim, dim, dim, cra_blocks)   # 메타 → 이미지 표현 (image 결손 때)
+            self.cra_i2m = CRA(dim, dim, dim, cra_blocks)   # 이미지 → 메타 표현 (meta 결손 때)
 
     def enc_img(self, px): return self.siglip.get_image_features(pixel_values=px)
     def proj(self, zi, meta): return self.pi(zi), self.meta_mlp(meta)
@@ -105,12 +140,43 @@ def metrics(logits, y, n_cls=6):
     return out
 
 
+def train_teacher(args, meta, tr, va, device):
+    """v6 kd 교사: zerofill과 같은 학습(같은 optimizer·epoch·full val macro-F1 체크포인트 선택). 기존 방법은 이 함수를 쓰지 않음."""
+    t = PadModel(meta.shape[1], len(DIAGNOSES), siglip_name=args.siglip_name).to(device)
+    hm = [t.pi, t.meta_mlp, t.cls, t.head_i, t.head_m]
+    hp = [p for m in hm for p in m.parameters()]; hid = set(id(p) for p in hp)
+    bb = [p for p in t.parameters() if p.requires_grad and id(p) not in hid]
+    opt = torch.optim.Adam([{"params": bb, "lr": args.lr}, {"params": hp, "lr": args.head_lr}], weight_decay=args.wd)
+    best = {"val": -1, "state": None}
+    for ep in range(args.epochs):
+        t.train(); tot = 0
+        for px, mt, yy in tr:
+            px, mt, yy = px.to(device), mt.to(device).float(), yy.to(device)
+            pi, pm = t.proj(t.enc_img(px), mt)
+            loss = F.cross_entropy(t.classify(pi, pm), yy)
+            opt.zero_grad(); loss.backward(); opt.step(); tot += float(loss.detach())
+        t.eval(); L, Y = [], []
+        with torch.no_grad():
+            for px, mt, yy in va:
+                pi, pm = t.proj(t.enc_img(px.to(device)), mt.to(device).float()); L.append(t.classify(pi, pm).cpu()); Y.append(yy)
+        vf = metrics(torch.cat(L), torch.cat(Y))["f1_macro"]
+        if vf > best["val"]:
+            best.update(val=vf, state={k: v.detach().cpu().clone() for k, v in t.state_dict().items()})
+        print("[teacher] fold%d ep%d loss%.3f val_f1 %.3f (best %.3f)" % (args.fold, ep + 1, tot / len(tr), vf, best["val"]), flush=True)
+    t.load_state_dict({k: v.to(device) for k, v in best["state"].items()})
+    t.eval()
+    for p in t.parameters():
+        p.requires_grad_(False)
+    return t
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data_dir", required=True)
     ap.add_argument("--splits", default="thesis_round/B0/splits.json")
     ap.add_argument("--fold", type=int, required=True)
-    ap.add_argument("--method", choices=["zerofill", "gamma", "moddrop", "gamma_moddrop", "only_image", "only_meta"], default="zerofill")
+    ap.add_argument("--method", choices=["zerofill", "gamma", "moddrop", "gamma_moddrop", "only_image", "only_meta", "mmin", "kd"],
+                    default="zerofill")
     ap.add_argument("--gamma", type=float, default=8.0)
     ap.add_argument("--moddrop_p", type=float, default=0.3)
     ap.add_argument("--siglip_name", default=SIGLIP)
@@ -124,6 +190,10 @@ def main():
     ap.add_argument("--out", default="results/thesis_round/B/pad.json")
     ap.add_argument("--seed", type=int, default=0, help="B2와 동일하게 0 (변경 금지: B2-B3 연결)")
     ap.add_argument("--save_model", default="", help="경로 지정 시 학습가능 파라미터(+head)만 저장")
+    ap.add_argument("--cra_blocks", type=int, default=3, help="v6 mmin: CRA 잔차 블록 수(train_v12 기본값과 같음)")
+    ap.add_argument("--lam_rec", type=float, default=1.0, help="v6 mmin: 재구성 손실 가중치(train_v12 기본값과 같음)")
+    ap.add_argument("--kd_w", type=float, default=1.0, help="v6 kd: 증류 가중치(train_v12 기본값과 같음)")
+    ap.add_argument("--save_logits", default="", help="v6: json 저장 뒤 val·test 로짓 npz 저장 경로")
     args = ap.parse_args()
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     t_start = time.time()
@@ -145,7 +215,8 @@ def main():
                                           shuffle=shuf, num_workers=args.workers)
     tr = mk(np.array(fold["train"]), True); va = mk(np.array(fold["val"]), False); te = mk(np.array(fold["test"]), False)
 
-    model = PadModel(meta.shape[1], len(DIAGNOSES), siglip_name=args.siglip_name).to(device)
+    model = PadModel(meta.shape[1], len(DIAGNOSES), siglip_name=args.siglip_name,
+                     mmin=(args.method == "mmin"), cra_blocks=args.cra_blocks).to(device)
 
     # ---- raw suff (학습 전): image_raw(pretrained 고정 특징), meta ----
     zi_tr0, _, _, ytr = extract(model, mk(np.array(fold["train"]), False), device)
@@ -155,7 +226,12 @@ def main():
     suff_meta = suff(mtr, ytr, mte, yte)
 
     # ---- 학습 ----
+    teacher = None
+    if args.method == "kd":                          # v6 kd: 같은 seed 흐름에서 zerofill 교사를 먼저 학습(full val macro-F1로 체크포인트)·고정
+        teacher = train_teacher(args, meta, tr, va, device)
     head_mods = [model.pi, model.meta_mlp, model.cls, model.head_i, model.head_m]
+    if args.method == "mmin":
+        head_mods += [model.cra_m2i, model.cra_i2m]
     hp = [p for m in head_mods for p in m.parameters()]; hid = set(id(p) for p in hp)
     bb = [p for p in model.parameters() if p.requires_grad and id(p) not in hid]
     opt = torch.optim.Adam([{"params": bb, "lr": args.lr}, {"params": hp, "lr": args.head_lr}], weight_decay=args.wd)
@@ -185,7 +261,23 @@ def main():
                 dm = (torch.rand(n, 1, device=device) < args.moddrop_p).float()
                 both = ((di + dm) > 1.5).float(); di, dm = di * (1 - both), dm * (1 - both)
                 a, b = pi * (1 - di), pm * (1 - dm)
+            if args.method == "mmin":                  # v6: 결손 패턴 학습 + 재구성 (train_v12 mmin과 같은 구성)
+                pi_hat, pm_hat = model.cra_m2i(pm), model.cra_i2m(pi)
+                rec = F.mse_loss(pi_hat, pi.detach()) + F.mse_loss(pm_hat, pm.detach())
+                patt = torch.randint(0, 3, (pi.size(0), 1), device=device)    # 0 none / 1 image결손 / 2 meta결손
+                ui, um = (patt == 1).float(), (patt == 2).float()
+                a = pi * (1 - ui) + pi_hat * ui
+                b = pm * (1 - um) + pm_hat * um
             loss = F.cross_entropy(model.classify(a, b), yy)
+            if args.method == "mmin":
+                loss = loss + args.lam_rec * rec
+            if args.method == "kd":                    # v6: 교사 full 분포를 학생의 결손 입력(투영 0)에 증류
+                with torch.no_grad():
+                    pit, pmt = teacher.proj(teacher.enc_img(px), mt)
+                    pt = F.softmax(teacher.classify(pit, pmt), 1)
+                li = F.log_softmax(model.classify(torch.zeros_like(pi), pm), 1)
+                lm = F.log_softmax(model.classify(pi, torch.zeros_like(pm)), 1)
+                loss = loss + args.kd_w * (F.kl_div(li, pt, reduction="batchmean") + F.kl_div(lm, pt, reduction="batchmean"))
             if args.method in ("gamma", "gamma_moddrop"):
                 loss = loss + args.gamma * (F.cross_entropy(model.head_i(pi), yy) + F.cross_entropy(model.head_m(pm), yy))
             opt.zero_grad(); loss.backward(); opt.step(); tot += float(loss.detach())
@@ -197,13 +289,22 @@ def main():
 
     # ---- 결손 평가: full / image_missing(pi=0) / meta_missing(pm=0) [+보조 meta_missing_input0] ----
     @torch.no_grad()
-    def eval_cases(pi_, pm_, y_):
+    def case_logits(pi_, pm_):
         pi_, pm_ = pi_.to(device), pm_.to(device)
+        if args.method == "mmin":                    # v6: 결손 모달 = 남은 모달에서 재구성(0 채움 정의 없음)
+            pm_hat = model.cra_i2m(pi_)
+            return {"full": model.classify(pi_, pm_).cpu(),
+                    "image_missing": model.classify(model.cra_m2i(pm_), pm_).cpu(),
+                    "meta_missing": model.classify(pi_, pm_hat).cpu(),
+                    "meta_missing_input0": model.classify(pi_, pm_hat).cpu()}
         pm_in0 = model.meta_mlp(torch.zeros(pi_.size(0), meta.shape[1], device=device))
-        return {"full": metrics(model.classify(pi_, pm_).cpu(), y_),
-                "image_missing": metrics(model.classify(torch.zeros_like(pi_), pm_).cpu(), y_),
-                "meta_missing": metrics(model.classify(pi_, torch.zeros_like(pm_)).cpu(), y_),
-                "meta_missing_input0": metrics(model.classify(pi_, pm_in0).cpu(), y_)}
+        return {"full": model.classify(pi_, pm_).cpu(),
+                "image_missing": model.classify(torch.zeros_like(pi_), pm_).cpu(),
+                "meta_missing": model.classify(pi_, torch.zeros_like(pm_)).cpu(),
+                "meta_missing_input0": model.classify(pi_, pm_in0).cpu()}
+
+    def eval_cases(pi_, pm_, y_):
+        return {k: metrics(v, y_) for k, v in case_logits(pi_, pm_).items()}
 
     _, pi_te, pm_te, yte2 = extract(model, te, device)
     ev = eval_cases(pi_te, pm_te, yte2)
@@ -235,6 +336,21 @@ def main():
                   "checkpoint": ckpt, "seed": args.seed}
     json.dump(res, open(args.out, "w"), indent=2, default=float)
     print(">>> saved", args.out)
+    if args.save_logits:                             # v6: json 저장 이후 → 위 결과에 영향 없음. 키는 v2_pad_dump.py와 같음(+headi·headm)
+        arr = {}
+        with torch.no_grad():
+            for split, (pi_s, pm_s, y_s) in (("val", (pi_va, pm_va, yva)), ("test", (pi_te, pm_te, yte2))):
+                lg = case_logits(pi_s, pm_s)
+                arr[split + "_full"] = lg["full"].numpy()
+                arr[split + "_image_missing"] = lg["image_missing"].numpy()
+                arr[split + "_meta_missing_input0"] = lg["meta_missing_input0"].numpy()
+                arr[split + "_meta_missing_proj0"] = lg["meta_missing"].numpy()
+                arr[split + "_headi"] = model.head_i(pi_s.to(device)).cpu().numpy()
+                arr[split + "_headm"] = model.head_m(pm_s.to(device)).cpu().numpy()
+                arr[split + "_y"] = y_s.numpy()
+        os.makedirs(os.path.dirname(args.save_logits) or ".", exist_ok=True)
+        np.savez_compressed(args.save_logits, **arr)
+        print(">>> logits saved", args.save_logits)
     print("  suff image_raw %.3f | meta %.3f || full %.3f img_miss %.3f meta_miss %.3f (input0 %.3f) | %.0fs" % (
         suff_img_raw, suff_meta, ev["full"]["f1_macro"], ev["image_missing"]["f1_macro"], ev["meta_missing"]["f1_macro"],
         ev["meta_missing_input0"]["f1_macro"], res["run"]["elapsed_sec"]))
