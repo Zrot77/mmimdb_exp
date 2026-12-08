@@ -24,7 +24,12 @@ fi
 conda env list | grep -q "^map_v7 " || conda create -y -n map_v7 python=3.7 > "$OUT/env_create.log" 2>&1 || stop "conda create 실패(env_create.log)"
 conda activate map_v7 || stop "conda activate map_v7 실패"
 python -c "import torch, torchvision; assert torch.__version__.startswith('1.10.0')" 2>/dev/null || pip install torch==1.10.0+cu113 torchvision==0.11.1+cu113 -f https://download.pytorch.org/whl/cu113/torch_stable.html > "$OUT/pip_torch.log" 2>&1 || stop "torch 설치 실패(pip_torch.log) — 필요: torch==1.10.0+cu113, torchvision==0.11.1+cu113 (download.pytorch.org/whl/cu113)"
-python -c "import sacred, pytorch_lightning, timm, pyarrow, einops" 2>/dev/null || pip install -r requirements.txt > "$OUT/pip_req.log" 2>&1 || stop "requirements 설치 실패(pip_req.log) — 필요: requirements.txt의 패키지(timm은 github)"
+if ! python -c "import sacred, pytorch_lightning, timm, pyarrow, einops" 2>/dev/null; then
+  # requirements.txt의 timm은 버전 고정 없는 github 최신본 → python 3.7과 맞지 않을 수 있어, 저장소 시기(2022~23)의 timm 0.4.12로 고정(임의 결정, 보고에 기록)
+  grep -v "pytorch-image-models" requirements.txt > "$OUT/requirements_v7.txt"
+  pip install -r "$OUT/requirements_v7.txt" > "$OUT/pip_req.log" 2>&1 || stop "requirements 설치 실패(pip_req.log) — 필요: requirements.txt의 패키지"
+  pip install timm==0.4.12 >> "$OUT/pip_req.log" 2>&1 || stop "timm 설치 실패(pip_req.log) — 필요: timm==0.4.12"
+fi
 python -c "import torch,pytorch_lightning,timm,pyarrow;print('torch',torch.__version__,'cuda',torch.cuda.is_available(),'pl',pytorch_lightning.__version__,'pyarrow',pyarrow.__version__)" > "$OUT/env_check.txt" 2>&1 || stop "환경 점검 실패(env_check.txt)"
 cat "$OUT/env_check.txt"
 step "데이터 변환(arrow)"
