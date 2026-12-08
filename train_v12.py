@@ -18,6 +18,12 @@ v11 고정 backbone(CLIP L0 이미지 타워 + 텍스트 고정 앵커 + proj(25
   python train_v12.py --mode synthetic --backbone stub --method mmin --smoke
   python train_v12.py --mode real --backbone clip --raw_root ~/Yechan/mmimdb_data/mmimdb \
       --feat_dir feats --method moddrop --moddrop_p 0.3 --epochs 8 --early_stop --wd 1e-4 --seed 1
+v7(ADDENDUM_v7_prereg.md) 추가 옵션 — 지정하지 않으면 기존 동작·난수 소비와 결과가 그대로(합성 데이터에서 비트 단위 확인):
+  --frozen_img --img_cache DIR : 영상 인코더 전체 고정. 사전학습 인코더의 영상 특징(eval)을 split별로 DIR에 한 번 저장해 쓴다
+                                 (모델은 그 특징을 입력으로 받음 = 인코더 출력 그대로). 텍스트는 기존 고정 특징
+  --train_missing r            : 학습 표본의 r(=0.3)에 고정 결손. RandomState(seed) 순열의 앞 r/2 텍스트 없음, 다음 r/2 영상 없음.
+                                 zerofill/gamma: 빠진 모달 표현 0, 정렬 항은 두 모달이 다 있는 표본만, 보조 손실은 있는 모달에만.
+                                 image_only/text_only: 그 모달이 있는 학습 표본만(Subset). val·test는 기존과 같음
 """
 import argparse
 import json
@@ -70,8 +76,9 @@ class CRA(nn.Module):
 class V12Model(nn.Module):
     def __init__(self, method="zerofill", backbone="clip", unfreeze_last=3, dim=256,
                  n_cls=N_GENRE, cra_blocks=3, ib_bottleneck=128, clip_name=CLIP_NAME,
-                 siglip_name=SIGLIP_NAME):
+                 siglip_name=SIGLIP_NAME, frozen=False):
         super().__init__()
+        self.cached = frozen                             # v7: True면 encode_image 입력이 이미 저장된 영상 특징
         self.method = method
         self.backbone = backbone
         self.dim = dim
@@ -83,12 +90,13 @@ class V12Model(nn.Module):
             self.clip = CLIPModel.from_pretrained(clip_name)
             for p in self.clip.parameters():
                 p.requires_grad_(False)
-            for blk in self.clip.vision_model.encoder.layers[-unfreeze_last:]:
-                for p in blk.parameters():
-                    p.requires_grad_(True)
-            for m in (self.clip.visual_projection, self.clip.vision_model.post_layernorm):
-                for p in m.parameters():
-                    p.requires_grad_(True)
+            if not frozen:                               # v7 frozen: 영상 인코더 전체 고정
+                for blk in self.clip.vision_model.encoder.layers[-unfreeze_last:]:
+                    for p in blk.parameters():
+                        p.requires_grad_(True)
+                for m in (self.clip.visual_projection, self.clip.vision_model.post_layernorm):
+                    for p in m.parameters():
+                        p.requires_grad_(True)
             img_dim = 512
         elif backbone == "siglip":
             from transformers import AutoModel                       # base/large/so400m/siglip2 일반 로드
@@ -96,20 +104,24 @@ class V12Model(nn.Module):
             for p in self.siglip.parameters():
                 p.requires_grad_(False)
             vm = self.siglip.vision_model                # v11 L0 방식: 마지막 블록들 + 풀링헤드 + post_layernorm FT
-            for blk in vm.encoder.layers[-unfreeze_last:]:
-                for p in blk.parameters():
-                    p.requires_grad_(True)
-            for nm in ("post_layernorm", "head"):        # 있으면 풀링헤드·post_ln도 FT
-                m = getattr(vm, nm, None)
-                if m is not None:
-                    for p in m.parameters():
+            if not frozen:                               # v7 frozen: 영상 인코더 전체 고정
+                for blk in vm.encoder.layers[-unfreeze_last:]:
+                    for p in blk.parameters():
                         p.requires_grad_(True)
+                for nm in ("post_layernorm", "head"):        # 있으면 풀링헤드·post_ln도 FT
+                    m = getattr(vm, nm, None)
+                    if m is not None:
+                        for p in m.parameters():
+                            p.requires_grad_(True)
             vc = self.siglip.config.vision_config
             img_dim = vc.hidden_size                                 # base 768 / large 1024 / so400m 1152
             print("  [siglip] {} | patch {} | img_res {} | hidden {}".format(
                 siglip_name, getattr(vc, "patch_size", "?"), getattr(vc, "image_size", "?"), img_dim))
         else:
             self.vision = StubVision(512)
+            if frozen:
+                for p in self.vision.parameters():
+                    p.requires_grad_(False)
             img_dim = 512
         self.img_dim, self.txt_dim = img_dim, txt_dim
         # 공통 proj + fusion 분류기 (+ 브랜치 head: gamma/ib용)
@@ -133,6 +145,8 @@ class V12Model(nn.Module):
             self.pi_b1 = nn.Linear(img_dim, txt_dim)
 
     def encode_image(self, px):
+        if self.cached:                                  # v7 frozen: 입력이 저장된 영상 특징
+            return px
         if self.backbone == "clip":
             return self.clip.get_image_features(pixel_values=px)
         if self.backbone == "siglip":
@@ -170,7 +184,65 @@ def make_loader(args, split, shuffle):
     if getattr(args, "limit", 0) and args.mode == "real":       # 스모크: 앞 N개만(SigLIP 경로 빠른 점검)
         from torch.utils.data import Subset
         ds = Subset(ds, list(range(min(args.limit, len(ds)))))
+    if getattr(args, "frozen_img", False):                      # v7 작업 7: 저장된 영상 특징으로 대체
+        ds = cached_image_ds(args, split, ds)
+    if getattr(args, "train_missing", 0.0) and split == "train":  # v7 작업 8: 학습 표본 고정 결손
+        ds = train_missing_ds(args, ds)
     return DataLoader(ds, batch_size=args.batch, shuffle=shuffle, num_workers=args.workers)
+
+
+@torch.no_grad()
+def cached_image_ds(args, split, ds):
+    """v7 작업 7: 사전학습 영상 인코더(전체 고정, eval)의 특징을 split별로 한 번 계산·저장하고 (zi, txt, y) 데이터셋으로 바꿈."""
+    from torch.utils.data import TensorDataset
+    assert args.img_cache, "--frozen_img에는 --img_cache 경로가 필요"
+    tag = args.backbone + ("_" + os.path.basename(str(args.siglip_name)) if args.backbone == "siglip" else "")
+    path = os.path.join(os.path.expanduser(args.img_cache), "%s_%s%s.pt" % (tag, split, "_lim%d" % args.limit if args.limit else ""))
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        enc = V12Model("zerofill", args.backbone, args.unfreeze_last, args.dim, siglip_name=args.siglip_name, frozen=True).to(dev)
+        enc.cached = False; enc.eval()
+        Z, T, Y = [], [], []
+        for px, txt, y in DataLoader(ds, batch_size=args.batch, shuffle=False, num_workers=args.workers):
+            Z.append(enc.encode_image(px.to(dev)).float().cpu()); T.append(txt.float()); Y.append(y.float())
+        del enc
+        torch.save({"zi": torch.cat(Z), "txt": torch.cat(T), "y": torch.cat(Y)}, path + ".tmp")
+        os.replace(path + ".tmp", path)
+        print("  [v7 frozen] 영상 특징 저장", path)
+    d = torch.load(path, map_location="cpu")
+    assert len(d["zi"]) == len(ds), "저장된 특징 수가 데이터셋과 다름"
+    print("  [v7 frozen] 영상 특징 사용", path, tuple(d["zi"].shape))
+    return TensorDataset(d["zi"], d["txt"], d["y"])
+
+
+class _MissDS(torch.utils.data.Dataset):
+    def __init__(self, ds, miss):
+        self.ds, self.miss = ds, miss
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        px, txt, y = self.ds[i][:3]
+        return px, txt, y, self.miss[i]
+
+
+def train_missing_ds(args, ds):
+    """v7 작업 8: RandomState(seed) 순열의 앞 r/2 = 텍스트 없음, 다음 r/2 = 영상 없음(학습 내내 고정)."""
+    from torch.utils.data import Subset
+    n = len(ds); perm = np.random.RandomState(args.seed).permutation(n); k = int(round(n * args.train_missing / 2))
+    txt_miss, img_miss = set(perm[:k].tolist()), set(perm[k:2 * k].tolist())
+    args._miss_counts = {"n_train": n, "text_missing": len(txt_miss), "image_missing": len(img_miss)}
+    if args.method == "image_only":
+        keep = [i for i in range(n) if i not in img_miss]; args._miss_counts["used"] = len(keep); return Subset(ds, keep)
+    if args.method == "text_only":
+        keep = [i for i in range(n) if i not in txt_miss]; args._miss_counts["used"] = len(keep); return Subset(ds, keep)
+    assert args.method in ("zerofill", "gamma"), "--train_missing은 zerofill/gamma/image_only/text_only만"
+    miss = torch.zeros(n, 2)                          # [영상 없음, 텍스트 없음]
+    miss[sorted(img_miss), 0] = 1.0; miss[sorted(txt_miss), 1] = 1.0
+    args._miss_counts["used"] = n
+    return _MissDS(ds, miss)
 
 
 @torch.no_grad()
@@ -178,7 +250,8 @@ def extract_proj(model, loader, device):
     """clean proj 특징 (pi, pt) + 라벨 — 결손 평가·suff용 (개입 없이)."""
     model.eval()
     pis, pts, ys = [], [], []
-    for px, txt, y in loader:
+    for batch in loader:
+        px, txt, y = batch[0], batch[1], batch[2]
         zi = model.encode_image(px.to(device))
         pi, pt = model.proj(zi, txt.to(device))
         pis.append(pi.cpu()); pts.append(pt.cpu()); ys.append(y)
@@ -248,10 +321,24 @@ def base_loss(model, pi, pt, y, args):
             + args.w_align * lc + args.beta * align_cos(pi, pt))
 
 
-def train_step(model, px, txt, y, args, teacher=None):
+def train_step(model, px, txt, y, args, teacher=None, miss=None):
     zi = model.encode_image(px)
     pi, pt = model.proj(zi, txt)
     m = model.method
+
+    if miss is not None:                   # v7 작업 8: 학습 표본 고정 결손(zerofill-η / gamma-η)
+        ki, kt = 1.0 - miss[:, 0:1], 1.0 - miss[:, 1:2]
+        loss = F.binary_cross_entropy_with_logits(model.classify(pi * ki, pt * kt), y)
+        both = (ki * kt).squeeze(1) > 0.5
+        if int(both.sum()) >= 2:          # 정렬 항: 두 모달이 다 있는 표본만
+            loss = loss + args.w_align * info_nce(pi[both], pt[both], args.temp) + args.beta * align_cos(pi[both], pt[both])
+        if m == "gamma":                   # 보조 손실: 있는 모달에만
+            hi, ht = ki.squeeze(1) > 0.5, kt.squeeze(1) > 0.5
+            if bool(hi.any()):
+                loss = loss + args.gamma * F.binary_cross_entropy_with_logits(model.head_i(pi[hi]), y[hi])
+            if bool(ht.any()):
+                loss = loss + args.gamma * F.binary_cross_entropy_with_logits(model.head_t(pt[ht]), y[ht])
+        return loss
 
     if m in ("image_only", "text_only"):   # v2 E2(사전등록 ADDENDUM_v2): 단일모달 천장 모델, 다른 모달을 보지 않음 → BCE만
         a = pi if m == "image_only" else torch.zeros_like(pi)
@@ -326,16 +413,17 @@ def train_step(model, px, txt, y, args, teacher=None):
 def run_training(args, method, tr, va, device, teacher=None, tag=""):
     model = V12Model(method, args.backbone, args.unfreeze_last, args.dim,
                      cra_blocks=args.cra_blocks, ib_bottleneck=args.ib_bottleneck,
-                     siglip_name=args.siglip_name).to(device)
+                     siglip_name=args.siglip_name, frozen=getattr(args, "frozen_img", False)).to(device)
     opt = build_opt(model, args)
     nbb = sum(p.numel() for g in opt.param_groups[:1] for p in g["params"])
     print("=== v12 {} | method={} | backbone {} | dev={} ===".format(tag, method, args.backbone, device))
     best = {"val": -1.0, "state": None, "ep": args.epochs}
     for ep in range(args.epochs):
         model.train(); tot = 0.0
-        for px, txt, y in tr:
-            px, txt, y = px.to(device), txt.to(device), y.to(device)
-            loss = train_step(model, px, txt, y, args, teacher=teacher)
+        for batch in tr:
+            px, txt, y = batch[0].to(device), batch[1].to(device), batch[2].to(device)
+            miss = batch[3].to(device) if len(batch) > 3 else None      # v7 작업 8에서만 4번째 원소
+            loss = train_step(model, px, txt, y, args, teacher=teacher, miss=miss)
             opt.zero_grad(); loss.backward(); opt.step()
             tot += float(loss.detach())
         print("  epoch {:>2d}  loss={:.4f}".format(ep + 1, tot / max(1, len(tr))))
@@ -476,6 +564,9 @@ def main():
     ap.add_argument("--causal", action="store_true", help="IB/MMIN 인과 probe(suff·분산·중복성) 추가 측정")
     ap.add_argument("--limit", type=int, default=0, help="real 스모크: 각 split 앞 N개만")
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--frozen_img", action="store_true", help="v7 작업 7: 영상 인코더 전체 고정 + 저장된 특징 사용")
+    ap.add_argument("--img_cache", default="", help="v7 작업 7: 영상 특징 저장 폴더")
+    ap.add_argument("--train_missing", type=float, default=0.0, help="v7 작업 8: 학습 표본 고정 결손 비율(0이면 끔)")
     ap.add_argument("--save_logits", default=None,
                     help="v2 E9: val·test 로짓(full/text결손/image결손)+라벨 npz. 결과 json 저장 이후 실행 → 기존 결과 불변")
     args = ap.parse_args()
@@ -546,8 +637,14 @@ def main():
     if checks:
         print("--- 재현 체크 ---", checks)
 
+    if getattr(args, "_miss_counts", None):           # v7 작업 8 기록(config에는 넣지 않음)
+        mc = args._miss_counts; del args._miss_counts
+    else:
+        mc = None
     res = {"method": args.method, "config": vars(args), "eval": ev, "val": ev_val,
            "suff": {"z_image": si, "z_text": stx}, "usage": usage, "checks": checks}
+    if mc is not None:
+        res["train_missing_counts"] = mc
     try:                                                         # v2: run 기록(지시서 규칙 5)
         import subprocess, time as _t
         res["run"] = {"elapsed_sec": round(_t.time() - T_START, 1),

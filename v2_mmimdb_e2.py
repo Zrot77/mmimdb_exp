@@ -6,6 +6,9 @@
   python v2_mmimdb_e2.py clip                                         # E2: image_only, text_only
   python v2_mmimdb_e2.py clip --methods zerofill,gamma --gamma 8.0 --outdir results/thesis_round/V2/E9_mmimdb   # E9
 이미 결과 json과 로짓이 모두 있는 run은 건너뛴다(중단 후 같은 명령으로 이어서 실행 가능).
+v7 추가 옵션(지정하지 않으면 기존 동작 그대로):
+  --set k=v[,k=v]   zf config의 값 k를 v로 바꿔 실행하고 결과 이름에 _k{v}를 붙임(예: --set lam_rec=0.3 → clip_mmin_lam_rec0.3_s1)
+  --extra "..."     train_v12.py에 인자를 그대로 덧붙임(예: --extra "--frozen_img --img_cache DIR"). 결과 이름은 그대로 → 새 --outdir 사용
 """
 import glob, json, os, re, subprocess, sys
 
@@ -24,6 +27,9 @@ SEEDS = [int(x) for x in opt("--seeds", "1,2,3").split(",")]   # seed 확장: �
 SKIP_KEYS = {"out", "save_preds", "save_model", "seed", "method", "causal", "smoke", "save_logits"}
 GAMMA_METHODS = ("gamma", "gamma_moddrop", "gamma_b1")   # --gamma는 이 방법들에만 적용(zerofill은 원 config 그대로 → 재현성 확인 가능)
 SIGLIP_DEFAULT = "siglip-so400m-patch14-384"
+SETS = [kv.split("=", 1) for kv in opt("--set", "").split(",") if kv]          # v7
+EXTRA = opt("--extra", "").split()                                             # v7
+SET_TAG = "".join("_%s%s" % (k, v) for k, v in SETS)
 
 known = set(re.findall(r'add_argument\("--([a-z_0-9]+)"', open("train_v12.py", encoding="utf-8").read()))
 assert "save_logits" in known, "train_v12.py에 --save_logits가 없음 → git pull 필요"
@@ -69,16 +75,20 @@ if NEW:   # 새 seed: 기존 seed 1~3의 설정이 seed 외에 모두 같을 때
 os.makedirs(OUTDIR, exist_ok=True)
 for m in METHODS:
     for s in SEEDS:
-        stem = "%s/%s_%s%s_s%d" % (OUTDIR, BB, m, ("_g" + GAMMA) if (GAMMA and m in ("gamma", "gamma_moddrop")) else "", s)
+        stem = "%s/%s_%s%s%s_s%d" % (OUTDIR, BB, m, ("_g" + GAMMA) if (GAMMA and m in ("gamma", "gamma_moddrop")) else "", SET_TAG, s)
         out, lg = stem + ".json", stem + "_logits.npz"
         override_g = GAMMA is not None and m in GAMMA_METHODS
         cmd = [sys.executable, "-u", "train_v12.py"]   # -u: 로그 즉시 기록(모니터링용)
         for k, v in chosen[s].items():
-            if k in SKIP_KEYS or k not in known or v is None or v is False or (override_g and k == "gamma"):
+            if k in SKIP_KEYS or k not in known or v is None or v is False or (override_g and k == "gamma") or k in dict(SETS):
                 continue
             cmd += ["--" + k] if v is True else ["--" + k, str(v)]
         if override_g:
             cmd += ["--gamma", GAMMA]
+        for k, v in SETS:                             # v7 --set
+            assert k in known, "train_v12.py에 없는 인자: " + k
+            cmd += ["--" + k, v]
+        cmd += EXTRA                                  # v7 --extra
         # 재현성 대조용: 같은 seed·방법(·γ)의 기존 결과 json이 있으면 설정 차이와 기존 수치를 출력
         if m != "zerofill":
             for f in sorted(glob.glob("results/*.json")):
