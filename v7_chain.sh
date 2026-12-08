@@ -2,13 +2,14 @@
 # 추가 실험 v7 체인 — 4일 무인 실행. 세션과 무관하게 돌고, 다시 실행하면 끝난 run은 건너뛰고 이어서 함. 끝에 ALL_CHAIN_DONE.
 #   cd ~/Yechan/mmimdb_exp && conda activate mmimdb
 #   nohup bash v7_chain.sh > results/thesis_round/V7/chain.log 2>&1 &
-# 규칙: thesis_round/ADDENDUM_v7_prereg.md. GPU 작업은 한 번에 하나(작업 5가 끝나기를 기다린 뒤 시작).
+# 규칙: thesis_round/ADDENDUM_v7_prereg.md. 체인은 GPU 하나만 씀(실행 때 CUDA_VISIBLE_DEVICES로 지정). 작업 5(다른 GPU)와는 작업 7까지 병행하고,
+# 작업 6.3부터는 작업 5가 끝난 뒤 진행(사용자 결정 2026-12-08: 두 번째 GPU 사용 허용).
 cd "$(dirname "$0")" || exit 1
 EXP=$PWD; V7=results/thesis_round/V7; mkdir -p $V7/analysis $V7/logs
 PY=$(which python)
 STATE=$V7/chain_start_epoch; [ -f $STATE ] || date +%s > $STATE      # 재실행해도 예산 시계는 처음 시작 시각 기준
 T0=$(cat $STATE); DEADLINE=$((T0 + 92 * 3600))
-echo "v7 chain $(date '+%F %T') | 사전 고정 문서 md5 $(md5sum thesis_round/ADDENDUM_v7_prereg.md | cut -d' ' -f1) | 저장 시각 $(stat -c '%y' thesis_round/ADDENDUM_v7_prereg.md | cut -d. -f1) | git $(git rev-parse --short HEAD) | python $PY"
+echo "v7 chain $(date '+%F %T') | host $(hostname) | CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-미지정} | 사전 고정 문서 md5 $(md5sum thesis_round/ADDENDUM_v7_prereg.md | cut -d' ' -f1) | 저장 시각 $(stat -c '%y' thesis_round/ADDENDUM_v7_prereg.md | cut -d. -f1) | git $(git rev-parse --short HEAD) | python $PY"
 log(){ echo "[$(date '+%m-%d %H:%M')] $*"; }
 left_h(){ echo $(( (DEADLINE - $(date +%s)) / 3600 )); }
 run2(){  # 이름, 명령… — 실패하면 한 번 더, 두 번 실패하면 로그 마지막 30줄을 남기고 넘어감
@@ -26,10 +27,23 @@ log "=== 0. CPU 분석(n=3, PAD) ==="
 run2 T124_A_n3 $PY v7_mmimdb_decomp.py --tag A_n3 --kd_seeds "siglip=1,2,3" --c1dir_siglip results/thesis_round/V3/C1_mmimdb
 run2 T3_pad $PY v7_pad_decomp.py
 
-# ---------------- 1. 작업 5 종료 대기 → 빠진 seed 보충 → 합친 폴더로 n=5 분석 ----------------
-log "=== 1. 작업 5(SigLIP KD seed 4·5) 종료 대기 ==="
-while pgrep -f "T5_siglip_kd45" > /dev/null; do sleep 300; done
-log "작업 5 프로세스 없음"
+# ---------------- 1. 작업 7: 두 인코더 고정(작업 5와 다른 GPU에서 먼저 진행 — 사용자 결정 2026-12-08) ----------------
+log "=== 1. 작업 7 (남은 예산 $(left_h)시간) ==="
+for bb in clip siglip; do for s in 1 2 3 4 5; do for m in zerofill gamma moddrop gamma_moddrop image_only text_only; do
+  stem=$V7/T7_frozen_$bb/${bb}_${m}$([ $m = gamma ] || [ $m = gamma_moddrop ] && echo _g8.0)_s$s
+  done_run $stem || run2 T7_${bb}_${m}_s$s $PY -u v2_mmimdb_e2.py $bb --methods $m --gamma 8.0 --seeds $s --outdir $V7/T7_frozen_$bb --extra "--frozen_img --img_cache $V7/T7_feats"
+done; done; done
+run2 T7_analysis $PY v7_more.py frozen
+
+# ---------------- 2. 작업 5 종료 대기 → 빠진 seed 보충 → 합친 폴더로 n=5 분석 ----------------
+log "=== 2. 작업 5(SigLIP KD seed 4·5) 종료 대기 ==="
+T5LOG=$V7/T5_siglip_kd45/run.log     # 공유 파일 시스템의 로그로 판단(작업 5가 다른 노드에서 돌아도 동작)
+while [ -f $T5LOG ] && ! grep -q "ALL DONE\|★" $T5LOG; do
+  age=$(( $(date +%s) - $(stat -c %Y $T5LOG) ))
+  [ $age -gt 10800 ] && { log "작업 5 로그가 3시간 동안 갱신되지 않음 → 멈춘 것으로 보고 진행(빠진 seed는 아래에서 보충)"; break; }
+  sleep 300
+done
+log "작업 5 종료 확인: $(grep -c '종료코드 0' $T5LOG 2>/dev/null)개 run 성공 기록"
 for s in 4 5; do
   done_run $V7/T5_siglip_kd45/siglip_kd_s$s || run2 T5_siglip_kd_s$s $PY -u v2_mmimdb_e2.py siglip --methods kd --seeds $s --outdir $V7/T5_siglip_kd45
 done
@@ -39,14 +53,6 @@ for s in 1 2 3; do for x in .json _logits.npz; do ln -sfn $EXP/results/thesis_ro
 for s in 4 5; do for x in .json _logits.npz; do [ -f $V7/T5_siglip_kd45/siglip_kd_s$s$x ] && ln -sfn $EXP/$V7/T5_siglip_kd45/siglip_kd_s$s$x $M/siglip_kd_s$s$x; done; done
 run2 T5_v5_siglip_n5 $PY v3_compare_mmimdb.py siglip --c1dir $M
 run2 T124_A_n5 $PY v7_mmimdb_decomp.py --tag A_n5 --c1dir_siglip $M
-
-# ---------------- 2. 작업 7: 두 인코더 고정 ----------------
-log "=== 2. 작업 7 (남은 예산 $(left_h)시간) ==="
-for bb in clip siglip; do for s in 1 2 3 4 5; do for m in zerofill gamma moddrop gamma_moddrop image_only text_only; do
-  stem=$V7/T7_frozen_$bb/${bb}_${m}$([ $m = gamma ] || [ $m = gamma_moddrop ] && echo _g8.0)_s$s
-  done_run $stem || run2 T7_${bb}_${m}_s$s $PY -u v2_mmimdb_e2.py $bb --methods $m --gamma 8.0 --seeds $s --outdir $V7/T7_frozen_$bb --extra "--frozen_img --img_cache $V7/T7_feats"
-done; done; done
-run2 T7_analysis $PY v7_more.py frozen
 
 # ---------------- 3. 작업 6.3: 설정 비교(CLIP seed 1) → 선택 → 필요 시 seed 2~5 → 설정 B 분석 ----------------
 log "=== 3. 작업 6.3 (남은 예산 $(left_h)시간) ==="

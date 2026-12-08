@@ -1,6 +1,6 @@
 #!/bin/bash
 # v7 작업 9 — 결손 프롬프트(Lee et al., CVPR 2023) 공식 코드로 기준 모델·제안 모델 학습 → 로짓 저장. 체인이 timeout 24h로 감싸 실행.
-#   bash v7_map/v7_map.sh <mmimdb_exp 절대경로>
+#   bash v7_map/v7_map.sh <mmimdb_exp 절대경로>          (V7_MAP_PREP_ONLY=1이면 환경·데이터·가중치 준비까지만, GPU 사용 없음)
 # 단계마다 실패하면 즉시 중단하고 이유·필요한 파일을 T9_map/STATUS에 적는다(우회하지 않음). 기존 mmimdb 환경은 건드리지 않음(별도 env map_v7).
 EXP=$1; W=$HOME/Yechan/v7_map; OUT=$EXP/results/thesis_round/V7/T9_map; RAW=$HOME/Yechan/mmimdb_data/mmimdb
 mkdir -p "$W" "$OUT"
@@ -18,9 +18,12 @@ cp "$EXP/v7_map/v7_map_eval.py" "$EXP/v7_map/v7_map_base_run.py" . || stop "보�
 mkdir -p datasets/missing_tables
 step "환경 map_v7 (python 3.7, torch 1.10.0+cu113)"
 source "$(conda info --base)/etc/profile.d/conda.sh" || stop "conda.sh를 찾지 못함"
+if conda env list | grep -q "^map_v7 "; then              # 이전에 중간에 끊긴 환경이면 지우고 다시 만듦
+  conda run -n map_v7 python -c "import sys; assert sys.version_info[:2] == (3, 7)" > /dev/null 2>&1 || { conda env remove -y -n map_v7 > "$OUT/env_remove.log" 2>&1; echo "불완전한 map_v7 환경 제거"; }
+fi
 conda env list | grep -q "^map_v7 " || conda create -y -n map_v7 python=3.7 > "$OUT/env_create.log" 2>&1 || stop "conda create 실패(env_create.log)"
 conda activate map_v7 || stop "conda activate map_v7 실패"
-python -c "import torch" 2>/dev/null || pip install torch==1.10.0+cu113 torchvision==0.11.1+cu113 -f https://download.pytorch.org/whl/cu113/torch_stable.html > "$OUT/pip_torch.log" 2>&1 || stop "torch 설치 실패(pip_torch.log) — 필요: torch==1.10.0+cu113, torchvision==0.11.1+cu113 (download.pytorch.org/whl/cu113)"
+python -c "import torch, torchvision; assert torch.__version__.startswith('1.10.0')" 2>/dev/null || pip install torch==1.10.0+cu113 torchvision==0.11.1+cu113 -f https://download.pytorch.org/whl/cu113/torch_stable.html > "$OUT/pip_torch.log" 2>&1 || stop "torch 설치 실패(pip_torch.log) — 필요: torch==1.10.0+cu113, torchvision==0.11.1+cu113 (download.pytorch.org/whl/cu113)"
 python -c "import sacred, pytorch_lightning, timm, pyarrow, einops" 2>/dev/null || pip install -r requirements.txt > "$OUT/pip_req.log" 2>&1 || stop "requirements 설치 실패(pip_req.log) — 필요: requirements.txt의 패키지(timm은 github)"
 python -c "import torch,pytorch_lightning,timm,pyarrow;print('torch',torch.__version__,'cuda',torch.cuda.is_available(),'pl',pytorch_lightning.__version__,'pyarrow',pyarrow.__version__)" > "$OUT/env_check.txt" 2>&1 || stop "환경 점검 실패(env_check.txt)"
 cat "$OUT/env_check.txt"
@@ -38,6 +41,7 @@ step "ViLT 사전학습 가중치"
 CKPT0=vilt_200k_mlm_itm.ckpt
 [ -s $CKPT0 ] || curl -sSL -o $CKPT0 https://github.com/dandelin/ViLT/releases/download/200k/vilt_200k_mlm_itm.ckpt || stop "가중치 다운로드 실패 — 필요: https://github.com/dandelin/ViLT/releases/download/200k/vilt_200k_mlm_itm.ckpt"
 [ $(stat -c %s $CKPT0) -gt 100000000 ] || stop "가중치 파일 크기 이상($(stat -c %s $CKPT0) bytes)"
+if [ "$V7_MAP_PREP_ONLY" = "1" ]; then echo "PREP_DONE $(date '+%F %T')" > "$OUT/STATUS"; step "준비 단계만 완료(학습은 체인에서)"; exit 0; fi
 COMMON="data_root=./datasets/mmimdb num_gpus=1 num_nodes=1 per_gpu_batchsize=32 task_finetune_mmimdb"
 best(){ ls -t result/$1_seed0_from_*/version_*/checkpoints/epoch=*.ckpt 2>/dev/null | head -1; }
 step "제안 모델(결손 인식 프롬프트, 저장소 기본값) 학습"
