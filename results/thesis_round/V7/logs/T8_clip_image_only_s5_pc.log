@@ -1,0 +1,26 @@
+C:\Users\kyc46\AppData\Local\anaconda3\envs\mmimdb_pc\lib\site-packages\transformers\tokenization_utils_base.py:1601: FutureWarning: `clean_up_tokenization_spaces` was not set. It will be set to `True` by default. This behavior will be depracted in transformers v4.45, and will be then set to `False` by default. For more details check this issue: https://github.com/huggingface/transformers/issues/31884
+  warnings.warn(
+C:\Users\kyc46\AppData\Local\anaconda3\envs\mmimdb_pc\lib\site-packages\torch\_utils.py:776: UserWarning: TypedStorage is deprecated. It will be removed in the future and UntypedStorage will be the only storage class. This should only matter to you if you are using storages directly.  To access UntypedStorage directly, use tensor.untyped_storage() instead of tensor.storage()
+  return self.fget.__get__(instance, owner)()
+=== v12 [main] | method=image_only | backbone clip | dev=cuda ===
+  epoch  1  loss=0.2370
+  epoch  2  loss=0.1878
+  epoch  3  loss=0.1604
+  epoch  4  loss=0.1260
+    [val] ep 4 full_micro=0.566 (best 0.566@4)
+  epoch  5  loss=0.0892
+  epoch  6  loss=0.0576
+  epoch  7  loss=0.0373
+  epoch  8  loss=0.0247
+    [val] ep 8 full_micro=0.562 (best 0.566@4)
+  => 조기중단 선택: epoch 4
+
+--- 결손 성능 (F1 macro / micro / weighted) ---
+  full  : 0.419 / 0.564 / 0.535
+  image : 0.019 / 0.115 / 0.030
+  text  : 0.419 / 0.564 / 0.535
+  both  : 0.019 / 0.115 / 0.030
+--- suff --- z_image 0.465  z_text 0.338
+--- usage --- img_share 1.000 (img_contrib 28.68 / txt_contrib 0.00)
+>>> saved results/thesis_round/V7/T8_eta/clip_image_only_s5.json
+>>> logits saved results/thesis_round/V7/T8_eta/clip_image_only_s5_logits.npz

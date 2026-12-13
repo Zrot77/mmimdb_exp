@@ -1,0 +1,112 @@
+{
+  "method": "gamma",
+  "config": {
+    "mode": "real",
+    "feat_dir": "feats",
+    "raw_root": "D:/MMN/mmimdb_data/mmimdb",
+    "backbone": "clip",
+    "siglip_name": "google/siglip-so400m-patch14-384",
+    "method": "gamma",
+    "unfreeze_last": 3,
+    "dim": 256,
+    "beta": 0.3,
+    "w_align": 1.0,
+    "temp": 0.07,
+    "gamma": 8.0,
+    "moddrop_p": 0.3,
+    "lam_b": 1.0,
+    "noise_sigma": 0.3,
+    "cra_blocks": 3,
+    "lam_rec": 1.0,
+    "kd_w": 1.0,
+    "ib_bottleneck": 128,
+    "ib_beta": 0.001,
+    "lam_suff": 1.0,
+    "epochs": 8,
+    "lr": 1e-05,
+    "head_lr": 0.001,
+    "batch": 64,
+    "wd": 0.0001,
+    "workers": 4,
+    "early_stop": true,
+    "eval_every": 4,
+    "seed": 5,
+    "out": "results/thesis_round/V7/T8_eta/clip_gamma_g8.0_s5.json",
+    "save_preds": null,
+    "save_model": null,
+    "causal": false,
+    "limit": 0,
+    "smoke": false,
+    "frozen_img": false,
+    "img_cache": "",
+    "train_missing": 0.3,
+    "save_logits": "results/thesis_round/V7/T8_eta/clip_gamma_g8.0_s5_logits.npz"
+  },
+  "eval": {
+    "full": {
+      "macro": 0.49922522974200884,
+      "micro": 0.6186164433176385,
+      "weighted": 0.5947772194400742
+    },
+    "image": {
+      "macro": 0.4266987634090203,
+      "micro": 0.5419139584870553,
+      "weighted": 0.5086260929672193
+    },
+    "text": {
+      "macro": 0.4730971255131205,
+      "micro": 0.5781309738380032,
+      "weighted": 0.5655196525157496
+    },
+    "both": {
+      "macro": 0.03015009264301194,
+      "micro": 0.30464163066356487,
+      "weighted": 0.1481428369934102
+    }
+  },
+  "val": {
+    "full": {
+      "macro": 0.5179816366597825,
+      "micro": 0.6232851985559567,
+      "weighted": 0.6017257062550504
+    },
+    "image": {
+      "macro": 0.4276135941259597,
+      "micro": 0.538705035971223,
+      "weighted": 0.5059817736413847
+    },
+    "text": {
+      "macro": 0.48189216488402986,
+      "micro": 0.5779996726141758,
+      "weighted": 0.5663851096091904
+    },
+    "both": {
+      "macro": 0.030359538063925152,
+      "micro": 0.30731868859697536,
+      "weighted": 0.15036989026216394
+    }
+  },
+  "suff": {
+    "z_image": 0.44861894535729974,
+    "z_text": 0.49004730524454365
+  },
+  "usage": {
+    "img_w_norm": 4.437002182006836,
+    "txt_w_norm": 5.5394673347473145,
+    "img_contrib": 16.540842056274414,
+    "txt_contrib": 13.167449951171875,
+    "img_usage_share": 0.5567752616532694
+  },
+  "checks": {},
+  "train_missing_counts": {
+    "n_train": 15481,
+    "text_missing": 2322,
+    "image_missing": 2322,
+    "used": 15481
+  },
+  "run": {
+    "elapsed_sec": 1107.4,
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "git_commit": "09a72af"
+  }
+}
