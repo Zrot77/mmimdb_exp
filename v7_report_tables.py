@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """v7 결과보고용 표 생성기. 집계 json만 읽는다(개별 예측·환자 자료 없음).
-사용: python v7_report_tables.py <analysis 폴더> > tables.md
+사용: python v7_report_tables.py <analysis 폴더> [작업 8 json 이름] > tables.md
 """
 import json, os, sys
 
@@ -166,7 +166,7 @@ for bb in ("clip", "siglip"):
         P("참조 R의 본문 − 고정: F1@0.5 %s, 재보정 %s, AUPRC %s\n" % (v(rf["f"]), v(rf["x"]), v(rf["a"])))
 
 # ---------------- 작업 8 ----------------
-ET = J("v7_eta.json")
+ET = J(sys.argv[2] if len(sys.argv) > 2 else "v7_eta.json")  # 작업 8 json(기본 n=4 파일)
 n = len(ET["seeds"])
 P("## [표] 작업 8 학습 결손(CLIP, 30%%) — seed %s, n=%d\n" % (ET["seeds"], n))
 for cell in ("text", "image"):

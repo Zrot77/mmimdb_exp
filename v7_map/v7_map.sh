@@ -47,7 +47,9 @@ CKPT0=vilt_200k_mlm_itm.ckpt
 [ -s $CKPT0 ] || curl -sSL -o $CKPT0 https://github.com/dandelin/ViLT/releases/download/200k/vilt_200k_mlm_itm.ckpt || stop "가중치 다운로드 실패 — 필요: https://github.com/dandelin/ViLT/releases/download/200k/vilt_200k_mlm_itm.ckpt"
 [ $(stat -c %s $CKPT0) -gt 100000000 ] || stop "가중치 파일 크기 이상($(stat -c %s $CKPT0) bytes)"
 if [ "$V7_MAP_PREP_ONLY" = "1" ]; then echo "PREP_DONE $(date '+%F %T')" > "$OUT/STATUS"; step "준비 단계만 완료(학습은 체인에서)"; exit 0; fi
-COMMON="data_root=./datasets/mmimdb num_gpus=1 num_nodes=1 per_gpu_batchsize=32 task_finetune_mmimdb"
+BS=${V7_MAP_BS:-32}   # GPU 한 번에 올리는 표본 수(저장소 README: BS_FITS_YOUR_GPU). 실효 배치 256은 기울기 누적으로 같게 유지됨
+echo "per_gpu_batchsize=$BS" | tee -a "$OUT/ckpts.txt"
+COMMON="data_root=./datasets/mmimdb num_gpus=1 num_nodes=1 per_gpu_batchsize=$BS task_finetune_mmimdb"
 best(){ ls -t result/$1_seed0_from_*/version_*/checkpoints/epoch=*.ckpt 2>/dev/null | head -1; }
 step "제안 모델(결손 인식 프롬프트, 저장소 기본값) 학습"
 [ -n "$(best map_prompt)" ] || python run.py with $COMMON load_path=$PWD/$CKPT0 exp_name=map_prompt > "$OUT/train_prompt.log" 2>&1
