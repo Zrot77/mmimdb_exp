@@ -5,6 +5,7 @@ test_ratio·test_type은 저장소 규칙대로 val과 test에 함께 적용된�
 import os, copy
 import numpy as np
 import torch
+import torchmetrics  # transformers보다 먼저 import(v7_map_base_run.py와 같은 이유)
 from vilt.config import ex
 from vilt.datamodules.mmimdb_datamodule import MMIMDBDataModule
 if os.environ.get("V7_BASELINE") == "1":
